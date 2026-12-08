@@ -165,9 +165,8 @@ impl EventLoop {
                 connect(&mut self.options),
             )
             .await??;
-            // Last session might contain packets which aren't acked. If it's a new session, clear the pending packets.
             if !connack.session_present {
-                self.pending.clear();
+                start_new_session(&mut self.pending);
             }
             self.network = Some(network);
 
@@ -287,6 +286,21 @@ impl EventLoop {
             }
         }
     }
+}
+
+/// The broker kept no session, so packet ids from the last one mean nothing.
+/// Keep the requests themselves, publishes under a fresh id, and drop only
+/// the acks and releases that belong to the old session.
+fn start_new_session(pending: &mut VecDeque<Request>) {
+    pending.retain_mut(|request| match request {
+        Request::Publish(publish) => {
+            publish.pkid = 0;
+            publish.dup = false;
+            true
+        }
+        Request::PubAck(_) | Request::PubRec(_) | Request::PubComp(_) | Request::PubRel(_) => false,
+        _ => true,
+    });
 }
 
 /// This stream internally processes requests from the request stream provided to the eventloop
@@ -447,5 +461,34 @@ async fn mqtt_connect(
         }
         Incoming::ConnAck(connack) => Err(ConnectionError::ConnectionRefused(connack.code)),
         packet => Err(ConnectionError::NotConnAck(Box::new(packet))),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::super::mqttbytes::QoS;
+    use super::*;
+
+    #[test]
+    fn new_session_keeps_requests_and_drops_old_acks() {
+        let mut publish = Publish::new("t", QoS::AtLeastOnce, "p", None);
+        publish.pkid = 7;
+        publish.dup = true;
+        let subscribe = Subscribe::new(Filter::new("t", QoS::AtLeastOnce), None);
+
+        let mut pending = VecDeque::from([
+            Request::Publish(publish),
+            Request::PubAck(PubAck::new(3, None)),
+            Request::PubRel(PubRel::new(4, None)),
+            Request::Subscribe(subscribe),
+        ]);
+        start_new_session(&mut pending);
+
+        assert_eq!(pending.len(), 2);
+        match &pending[0] {
+            Request::Publish(p) => assert!(p.pkid == 0 && !p.dup),
+            r => panic!("unexpected {r:?}"),
+        }
+        assert!(matches!(pending[1], Request::Subscribe(_)));
     }
 }

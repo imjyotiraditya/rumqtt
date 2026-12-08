@@ -173,9 +173,8 @@ impl EventLoop {
                 Ok(inner) => inner?,
                 Err(_) => return Err(ConnectionError::NetworkTimeout),
             };
-            // Last session might contain packets which aren't acked. If it's a new session, clear the pending packets.
             if !connack.session_present {
-                self.pending.clear();
+                start_new_session(&mut self.pending);
             }
             self.network = Some(network);
 
@@ -314,6 +313,21 @@ impl EventLoop {
             }
         }
     }
+}
+
+/// The broker kept no session, so packet ids from the last one mean nothing.
+/// Keep the requests themselves, publishes under a fresh id, and drop only
+/// the acks and releases that belong to the old session.
+fn start_new_session(pending: &mut VecDeque<Request>) {
+    pending.retain_mut(|request| match request {
+        Request::Publish(publish) => {
+            publish.pkid = 0;
+            publish.dup = false;
+            true
+        }
+        Request::PubAck(_) | Request::PubRec(_) | Request::PubComp(_) | Request::PubRel(_) => false,
+        _ => true,
+    });
 }
 
 /// This stream internally processes requests from the request stream provided to the eventloop
